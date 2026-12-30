@@ -15,7 +15,9 @@ from typing import cast, TypeAlias
 from qutebrowser.qt.core import (pyqtSignal, pyqtSlot, Qt, QPoint, QPointF, QUrl,
                           QObject, QByteArray, QTimer)
 from qutebrowser.qt.network import QAuthenticator
-from qutebrowser.qt.webenginecore import QWebEnginePage, QWebEngineScript, QWebEngineHistory
+from qutebrowser.qt.webenginecore import (
+    QWebEnginePage, QWebEngineScript, QWebEngineScriptCollection, QWebEngineHistory,
+)
 
 from qutebrowser.config import config
 from qutebrowser.browser import browsertab, eventfilter, shared, webelem, greasemonkey
@@ -1061,29 +1063,54 @@ class _WebEngineScripts(QObject):
         code = javascript.assemble('stylesheet', 'set_css', css)
         self._tab.run_js_async(code)
 
+    def _profile_scripts(self) -> QWebEngineScriptCollection:
+        """Get the shared script collection for the tab's profile."""
+        profile = self._widget.page().profile()
+        assert profile is not None
+        scripts = profile.scripts()
+        assert scripts is not None
+        return scripts
+
+    def _find_js(self, full_name: str) -> list[QWebEngineScript]:
+        """Find profile-level QWebEngineScripts matching full_name."""
+        scripts = self._profile_scripts()
+        if machinery.IS_QT6:
+            return scripts.find(full_name)
+        return scripts.findScripts(full_name)
+
     def _inject_js(self, name, js_code, *,
                    world=QWebEngineScript.ScriptWorldId.ApplicationWorld,
                    injection_point=QWebEngineScript.InjectionPoint.DocumentCreation,
                    subframes=False):
         """Inject the given script to run early on a page load."""
+        full_name = f'_qute_{name}'
         script = QWebEngineScript()
         script.setInjectionPoint(injection_point)
         script.setSourceCode(js_code)
         script.setWorldId(world)
         script.setRunsOnSubFrames(subframes)
-        script.setName(f'_qute_{name}')
-        self._widget.page().scripts().insert(script)
+        script.setName(full_name)
+
+        scripts = self._profile_scripts()
+        existing = self._find_js(full_name)
+        if (
+            len(existing) == 1
+            and existing[0].sourceCode() == script.sourceCode()
+            and existing[0].worldId() == script.worldId()
+            and existing[0].injectionPoint() == script.injectionPoint()
+            and existing[0].runsOnSubFrames() == script.runsOnSubFrames()
+        ):
+            return
+
+        for old_script in existing:
+            scripts.remove(old_script)
+        scripts.insert(script)
 
     def _remove_js(self, name):
         """Remove an early QWebEngineScript."""
-        scripts = self._widget.page().scripts()
-        if machinery.IS_QT6:
-            for script in scripts.find(f'_qute_{name}'):
-                scripts.remove(script)
-        else:  # Qt 5
-            script = scripts.findScript(f'_qute_{name}')
-            if not script.isNull():
-                scripts.remove(script)
+        scripts = self._profile_scripts()
+        for script in self._find_js(f'_qute_{name}'):
+            scripts.remove(script)
 
     def init(self):
         """Initialize global qutebrowser JavaScript."""
@@ -1108,7 +1135,6 @@ class _WebEngineScripts(QObject):
         Partially inspired by QupZilla:
         https://github.com/QupZilla/qupzilla/blob/v2.0/src/lib/app/mainapplication.cpp#L1063-L1101
         """
-        self._remove_js('stylesheet')
         css = shared.get_user_stylesheet()
         js_code = javascript.wrap_global(
             'stylesheet',
@@ -1225,20 +1251,32 @@ class _WebEngineScripts(QObject):
 
     def _inject_site_specific_quirks(self):
         """Add site-specific quirk scripts."""
-        if not config.val.content.site_specific_quirks.enabled:
-            return
+        active_quirks = []
+        if config.val.content.site_specific_quirks.enabled:
+            active_quirks = [
+                quirk
+                for quirk in self._get_quirks()
+                if quirk.predicate
+                and quirk.name not in config.val.content.site_specific_quirks.skip
+            ]
 
-        for quirk in self._get_quirks():
-            if not quirk.predicate:
-                continue
+        desired_names = {f'_qute_quirk_{quirk.filename}' for quirk in active_quirks}
+        profile_scripts = self._profile_scripts()
+        for existing in profile_scripts.toList():
+            if (
+                existing.name().startswith('_qute_quirk_')
+                and existing.name() not in desired_names
+            ):
+                profile_scripts.remove(existing)
+
+        for quirk in active_quirks:
             src = resources.read_file(f'javascript/quirks/{quirk.filename}.user.js')
-            if quirk.name not in config.val.content.site_specific_quirks.skip:
-                self._inject_js(
-                    f'quirk_{quirk.filename}',
-                    src,
-                    world=quirk.world,
-                    injection_point=quirk.injection_point,
-                )
+            self._inject_js(
+                f'quirk_{quirk.filename}',
+                src,
+                world=quirk.world,
+                injection_point=quirk.injection_point,
+            )
 
 
 class WebEngineTabPrivate(browsertab.AbstractTabPrivate):
